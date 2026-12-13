@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -38,8 +39,10 @@ type ServerConfig struct {
 	// Port to listen on (default: 8082).
 	Port int
 
-	// ListenHost is the loopback address the HTTP server binds to
-	// ("127.0.0.1", "::1", or "localhost"). Empty means 127.0.0.1.
+	// ListenHost is the loopback address the HTTP server binds to.
+	// Empty or "localhost" listens on both 127.0.0.1 and ::1, so a
+	// client that resolves localhost to either address can connect.
+	// "127.0.0.1" or "::1" listens on that address only.
 	// Any other address is rejected so the process cannot accept
 	// connections from the network. Combined with Port.
 	ListenHost string
@@ -106,7 +109,7 @@ type ServerConfig struct {
 }
 
 func RunHTTPServer(cfg ServerConfig) error {
-	addr, err := resolveListenAddress(cfg.ListenHost, cfg.Port)
+	addrs, err := resolveListenAddresses(cfg.ListenHost, cfg.Port)
 	if err != nil {
 		return err
 	}
@@ -206,8 +209,15 @@ func RunHTTPServer(cfg ServerConfig) error {
 	})
 	logger.Info("OAuth protected resource endpoints registered", "baseURL", cfg.BaseURL)
 
-	httpSvr := http.Server{
-		Addr:              addr,
+	listeners, skipped, err := listenLoopback(addrs)
+	if err != nil {
+		return err
+	}
+	for _, addr := range skipped {
+		logger.Warn("skipping loopback address", "addr", addr)
+	}
+
+	httpSvr := &http.Server{
 		Handler:           r,
 		ReadHeaderTimeout: 60 * time.Second,
 	}
@@ -227,43 +237,104 @@ func RunHTTPServer(cfg ServerConfig) error {
 		dumpTranslations()
 	}
 
-	logger.Info("HTTP server listening", "addr", addr)
-	if err := httpSvr.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		return fmt.Errorf("HTTP server error: %w", err)
+	bound := make([]string, len(listeners))
+	for i, ln := range listeners {
+		bound[i] = ln.Addr().String()
+	}
+	logger.Info("HTTP server listening", "addrs", bound)
+
+	errCh := make(chan error, len(listeners))
+	for _, ln := range listeners {
+		go func(ln net.Listener) {
+			errCh <- httpSvr.Serve(ln)
+		}(ln)
+	}
+	var serveErr error
+	for range listeners {
+		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) && serveErr == nil {
+			serveErr = err
+			stop()
+		}
+	}
+	if serveErr != nil {
+		return fmt.Errorf("HTTP server error: %w", serveErr)
 	}
 
 	logger.Info("server stopped gracefully")
 	return nil
 }
 
-// resolveListenAddress returns the loopback address passed to http.Server.
-// An empty host means 127.0.0.1. Non-loopback hosts are rejected so the
-// process is never reachable from another machine.
-func resolveListenAddress(host string, port int) (string, error) {
+// resolveListenAddresses returns the loopback addresses the HTTP server should
+// bind. An empty host or "localhost" means both 127.0.0.1 and ::1, because
+// clients resolve localhost to either family and net.Listen on the name "localhost"
+// would open only one of them. An explicit loopback IP binds that address only.
+// Any other host is rejected so the process is never reachable from another machine.
+func resolveListenAddresses(host string, port int) ([]string, error) {
 	host = strings.TrimSpace(host)
 	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
 		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 	}
-	if host == "" {
-		host = "127.0.0.1"
-	}
-
-	if strings.EqualFold(host, "localhost") {
-		ips, err := net.LookupIP(host)
-		if err != nil {
-			return "", fmt.Errorf("resolving listen host %q: %w", host, err)
+	portStr := strconv.Itoa(port)
+	if host == "" || strings.EqualFold(host, "localhost") {
+		if strings.EqualFold(host, "localhost") {
+			ips, err := net.LookupIP(host)
+			if err != nil {
+				return nil, fmt.Errorf("resolving listen host %q: %w", host, err)
+			}
+			if !allLoopback(ips) {
+				return nil, fmt.Errorf("refusing to listen on %q: localhost did not resolve to a loopback address", host)
+			}
 		}
-		if !allLoopback(ips) {
-			return "", fmt.Errorf("refusing to listen on %q: localhost did not resolve to a loopback address", host)
-		}
-		return net.JoinHostPort(host, strconv.Itoa(port)), nil
+		return []string{
+			net.JoinHostPort("127.0.0.1", portStr),
+			net.JoinHostPort("::1", portStr),
+		}, nil
 	}
 
 	ip := net.ParseIP(host)
 	if ip == nil || !ip.IsLoopback() {
-		return "", fmt.Errorf("refusing to listen on %q: the HTTP server only accepts loopback addresses (127.0.0.1, ::1, localhost)", host)
+		return nil, fmt.Errorf("refusing to listen on %q: the HTTP server only accepts loopback addresses (127.0.0.1, ::1, localhost)", host)
 	}
-	return net.JoinHostPort(ip.String(), strconv.Itoa(port)), nil
+	return []string{net.JoinHostPort(ip.String(), portStr)}, nil
+}
+
+// listenTCP is replaced in tests that simulate a missing address family.
+var listenTCP = net.Listen
+
+// listenLoopback opens every address. When more than one address is requested,
+// a missing IPv4 or IPv6 loopback is skipped so the other family still serves.
+// Any other listen error closes what was already opened and is returned.
+func listenLoopback(addrs []string) ([]net.Listener, []string, error) {
+	var listeners []net.Listener
+	var skipped []string
+	for _, addr := range addrs {
+		ln, err := listenTCP("tcp", addr)
+		if err != nil {
+			if len(addrs) > 1 && isMissingAddressFamily(err) {
+				skipped = append(skipped, addr)
+				continue
+			}
+			closeListeners(listeners)
+			return nil, nil, fmt.Errorf("HTTP server listen %s: %w", addr, err)
+		}
+		listeners = append(listeners, ln)
+	}
+	if len(listeners) == 0 {
+		return nil, skipped, fmt.Errorf("HTTP server could not listen on %s", strings.Join(addrs, ", "))
+	}
+	return listeners, skipped, nil
+}
+
+func closeListeners(listeners []net.Listener) {
+	for _, ln := range listeners {
+		_ = ln.Close()
+	}
+}
+
+func isMissingAddressFamily(err error) bool {
+	return errors.Is(err, syscall.EAFNOSUPPORT) ||
+		errors.Is(err, syscall.EPROTONOSUPPORT) ||
+		errors.Is(err, syscall.EADDRNOTAVAIL)
 }
 
 func allLoopback(ips []net.IP) bool {

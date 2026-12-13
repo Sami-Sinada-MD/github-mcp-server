@@ -2,7 +2,11 @@ package http
 
 import (
 	"context"
+	"net"
+	"strconv"
+	"syscall"
 	"testing"
+	"time"
 
 	ghcontext "github.com/github/github-mcp-server/pkg/context"
 	"github.com/github/github-mcp-server/pkg/github"
@@ -137,49 +141,50 @@ func TestCreateHTTPFeatureChecker(t *testing.T) {
 	}
 }
 
-func TestResolveListenAddress(t *testing.T) {
+func TestResolveListenAddresses(t *testing.T) {
+	both := []string{"127.0.0.1:8082", "[::1]:8082"}
 	tests := []struct {
 		name    string
 		host    string
 		port    int
-		want    string
+		want    []string
 		wantErr string
 	}{
 		{
-			name: "empty host is loopback",
+			name: "empty host listens on both loopbacks",
 			host: "",
 			port: 8082,
-			want: "127.0.0.1:8082",
+			want: both,
+		},
+		{
+			name: "localhost listens on both loopbacks",
+			host: "localhost",
+			port: 8082,
+			want: both,
 		},
 		{
 			name: "ipv4 loopback is joined with port",
 			host: "127.0.0.1",
 			port: 9090,
-			want: "127.0.0.1:9090",
+			want: []string{"127.0.0.1:9090"},
 		},
 		{
 			name: "ipv4 loopback range is joined with port",
 			host: "127.0.0.2",
 			port: 9090,
-			want: "127.0.0.2:9090",
+			want: []string{"127.0.0.2:9090"},
 		},
 		{
 			name: "ipv6 loopback is bracketed and joined with port",
 			host: "::1",
 			port: 9090,
-			want: "[::1]:9090",
+			want: []string{"[::1]:9090"},
 		},
 		{
 			name: "bracketed ipv6 loopback is joined with port",
 			host: "[::1]",
 			port: 9090,
-			want: "[::1]:9090",
-		},
-		{
-			name: "localhost is joined with port",
-			host: "localhost",
-			port: 8082,
-			want: "localhost:8082",
+			want: []string{"[::1]:9090"},
 		},
 		{
 			name:    "all interfaces is rejected",
@@ -215,7 +220,7 @@ func TestResolveListenAddress(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := resolveListenAddress(tt.host, tt.port)
+			got, err := resolveListenAddresses(tt.host, tt.port)
 			if tt.wantErr != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.wantErr)
@@ -226,6 +231,78 @@ func TestResolveListenAddress(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestListenLoopbackAcceptsV4AndV6(t *testing.T) {
+	port := freePort(t)
+	addrs, err := resolveListenAddresses("", port)
+	require.NoError(t, err)
+
+	listeners, skipped, err := listenLoopback(addrs)
+	require.NoError(t, err)
+	t.Cleanup(func() { closeListeners(listeners) })
+	assert.Empty(t, skipped)
+	require.Len(t, listeners, 2)
+
+	require.NoError(t, dialAddr(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port))))
+	require.NoError(t, dialAddr(t, net.JoinHostPort("::1", strconv.Itoa(port))))
+}
+
+func TestListenLoopbackIPv4OnlyRefusesIPv6(t *testing.T) {
+	port := freePort(t)
+	addrs, err := resolveListenAddresses("127.0.0.1", port)
+	require.NoError(t, err)
+
+	listeners, skipped, err := listenLoopback(addrs)
+	require.NoError(t, err)
+	t.Cleanup(func() { closeListeners(listeners) })
+	assert.Empty(t, skipped)
+	require.Len(t, listeners, 1)
+
+	require.NoError(t, dialAddr(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port))))
+	require.Error(t, dialAddr(t, net.JoinHostPort("::1", strconv.Itoa(port))))
+}
+
+func TestListenLoopbackSkipsUnsupportedFamily(t *testing.T) {
+	orig := listenTCP
+	t.Cleanup(func() { listenTCP = orig })
+
+	listenTCP = func(network, address string) (net.Listener, error) {
+		if network == "tcp" && len(address) > 0 && address[0] == '[' {
+			return nil, &net.OpError{Op: "listen", Net: network, Err: syscall.EAFNOSUPPORT}
+		}
+		return net.Listen(network, "127.0.0.1:0")
+	}
+
+	listeners, skipped, err := listenLoopback([]string{"127.0.0.1:18082", "[::1]:18082"})
+	require.NoError(t, err)
+	t.Cleanup(func() { closeListeners(listeners) })
+	require.Len(t, listeners, 1)
+	assert.Equal(t, []string{"[::1]:18082"}, skipped)
+}
+
+func TestIsMissingAddressFamily(t *testing.T) {
+	assert.True(t, isMissingAddressFamily(&net.OpError{Op: "listen", Err: syscall.EAFNOSUPPORT}))
+	assert.True(t, isMissingAddressFamily(&net.OpError{Op: "listen", Err: syscall.EADDRNOTAVAIL}))
+	assert.False(t, isMissingAddressFamily(&net.OpError{Op: "listen", Err: syscall.EADDRINUSE}))
+}
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+	return port
+}
+
+func dialAddr(t *testing.T, address string) error {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", address, time.Second)
+	if conn != nil {
+		_ = conn.Close()
+	}
+	return err
 }
 
 func TestRunHTTPServerRejectsRemoteBind(t *testing.T) {

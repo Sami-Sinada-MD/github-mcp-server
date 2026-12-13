@@ -40,6 +40,7 @@ func TestGitHubAppFlagsAreStdioOnly(t *testing.T) {
 func TestHTTPListenHostDefaultsToLoopback(t *testing.T) {
 	flag := httpCmd.Flags().Lookup("listen-host")
 	require.NotNil(t, flag)
-	assert.Equal(t, "127.0.0.1", flag.DefValue)
+	assert.Empty(t, flag.DefValue)
+	assert.Contains(t, flag.Usage, "127.0.0.1 and ::1")
 	assert.NotContains(t, flag.Usage, "all interfaces")
 }
