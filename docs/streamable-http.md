@@ -1,6 +1,8 @@
 # Streamable HTTP Server
 
-The Streamable HTTP mode enables the GitHub MCP Server to run as an HTTP service, allowing clients to connect via standard HTTP protocols. This mode is ideal for deployment scenarios where stdio transport isn't suitable, such as reverse proxy setups, containerized environments, or distributed architectures.
+The Streamable HTTP mode runs the GitHub MCP Server as an HTTP service for clients on the same machine. The process binds to loopback only (`127.0.0.1` by default) and refuses every other address, so it accepts no connections from the network. A reverse proxy on the same host can forward to that loopback port when you want TLS in front of it.
+
+Inside a container, loopback is the container's own loopback. Publishing the port with `-p` does not reach the process. Use the stdio server for containerized clients, or run the HTTP server on the host.
 
 ## Features
 
@@ -20,7 +22,7 @@ Start the server on the default port (8082):
 github-mcp-server http
 ```
 
-The server will be available at `http://localhost:8082`.
+The server listens on `127.0.0.1:8082` and is available at `http://127.0.0.1:8082`. `--listen-host` accepts only `127.0.0.1`, `::1`, or `localhost`. `--listen-host 0.0.0.0` (and any other non-loopback address) exits with an error.
 
 ### With Scope Challenge
 

@@ -36,3 +36,10 @@ func TestGitHubAppFlagsAreStdioOnly(t *testing.T) {
 	assert.NotNil(t, stdioCmd.Flags().Lookup("app-id"))
 	assert.Nil(t, httpCmd.Flags().Lookup("app-id"))
 }
+
+func TestHTTPListenHostDefaultsToLoopback(t *testing.T) {
+	flag := httpCmd.Flags().Lookup("listen-host")
+	require.NotNil(t, flag)
+	assert.Equal(t, "127.0.0.1", flag.DefValue)
+	assert.NotContains(t, flag.Usage, "all interfaces")
+}

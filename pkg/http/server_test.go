@@ -139,43 +139,99 @@ func TestCreateHTTPFeatureChecker(t *testing.T) {
 
 func TestResolveListenAddress(t *testing.T) {
 	tests := []struct {
-		name string
-		host string
-		port int
-		want string
+		name    string
+		host    string
+		port    int
+		want    string
+		wantErr string
 	}{
 		{
-			name: "empty host falls back to :port",
+			name: "empty host is loopback",
 			host: "",
 			port: 8082,
-			want: ":8082",
+			want: "127.0.0.1:8082",
 		},
 		{
-			name: "ipv4 host is joined with port",
+			name: "ipv4 loopback is joined with port",
 			host: "127.0.0.1",
 			port: 9090,
 			want: "127.0.0.1:9090",
 		},
 		{
-			name: "ipv6 host is bracketed and joined with port",
+			name: "ipv4 loopback range is joined with port",
+			host: "127.0.0.2",
+			port: 9090,
+			want: "127.0.0.2:9090",
+		},
+		{
+			name: "ipv6 loopback is bracketed and joined with port",
 			host: "::1",
 			port: 9090,
 			want: "[::1]:9090",
 		},
 		{
-			name: "hostname is joined with port",
+			name: "bracketed ipv6 loopback is joined with port",
+			host: "[::1]",
+			port: 9090,
+			want: "[::1]:9090",
+		},
+		{
+			name: "localhost is joined with port",
 			host: "localhost",
 			port: 8082,
 			want: "localhost:8082",
+		},
+		{
+			name:    "all interfaces is rejected",
+			host:    "0.0.0.0",
+			port:    8082,
+			wantErr: "loopback",
+		},
+		{
+			name:    "ipv6 unspecified is rejected",
+			host:    "::",
+			port:    8082,
+			wantErr: "loopback",
+		},
+		{
+			name:    "public ipv4 is rejected",
+			host:    "8.8.8.8",
+			port:    8082,
+			wantErr: "loopback",
+		},
+		{
+			name:    "lan ipv4 is rejected",
+			host:    "192.168.1.10",
+			port:    8082,
+			wantErr: "loopback",
+		},
+		{
+			name:    "hostname is rejected",
+			host:    "example.com",
+			port:    8082,
+			wantErr: "loopback",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := resolveListenAddress(tt.host, tt.port)
+			got, err := resolveListenAddress(tt.host, tt.port)
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				assert.Empty(t, got)
+				return
+			}
+			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestRunHTTPServerRejectsRemoteBind(t *testing.T) {
+	err := RunHTTPServer(ServerConfig{ListenHost: "0.0.0.0", Port: 8082})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "loopback")
 }
 
 func TestHeaderAllowedFeatureFlagsMatchesAllowed(t *testing.T) {

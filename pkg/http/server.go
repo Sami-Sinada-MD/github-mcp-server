@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -37,8 +38,10 @@ type ServerConfig struct {
 	// Port to listen on (default: 8082).
 	Port int
 
-	// ListenHost is the host the HTTP server binds to (e.g. "127.0.0.1").
-	// When empty, the server binds to all interfaces. Combined with Port.
+	// ListenHost is the loopback address the HTTP server binds to
+	// ("127.0.0.1", "::1", or "localhost"). Empty means 127.0.0.1.
+	// Any other address is rejected so the process cannot accept
+	// connections from the network. Combined with Port.
 	ListenHost string
 
 	// BaseURL is the publicly accessible URL of this server for OAuth resource metadata.
@@ -103,6 +106,11 @@ type ServerConfig struct {
 }
 
 func RunHTTPServer(cfg ServerConfig) error {
+	addr, err := resolveListenAddress(cfg.ListenHost, cfg.Port)
+	if err != nil {
+		return err
+	}
+
 	// Create app context
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -198,7 +206,6 @@ func RunHTTPServer(cfg ServerConfig) error {
 	})
 	logger.Info("OAuth protected resource endpoints registered", "baseURL", cfg.BaseURL)
 
-	addr := resolveListenAddress(cfg.ListenHost, cfg.Port)
 	httpSvr := http.Server{
 		Addr:              addr,
 		Handler:           r,
@@ -229,14 +236,46 @@ func RunHTTPServer(cfg ServerConfig) error {
 	return nil
 }
 
-// resolveListenAddress returns the address string passed to http.Server.
-// When host is empty the server binds to all interfaces on the given port;
-// otherwise host and port are joined into a single address.
-func resolveListenAddress(host string, port int) string {
-	if host == "" {
-		return fmt.Sprintf(":%d", port)
+// resolveListenAddress returns the loopback address passed to http.Server.
+// An empty host means 127.0.0.1. Non-loopback hosts are rejected so the
+// process is never reachable from another machine.
+func resolveListenAddress(host string, port int) (string, error) {
+	host = strings.TrimSpace(host)
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 	}
-	return net.JoinHostPort(host, strconv.Itoa(port))
+	if host == "" {
+		host = "127.0.0.1"
+	}
+
+	if strings.EqualFold(host, "localhost") {
+		ips, err := net.LookupIP(host)
+		if err != nil {
+			return "", fmt.Errorf("resolving listen host %q: %w", host, err)
+		}
+		if !allLoopback(ips) {
+			return "", fmt.Errorf("refusing to listen on %q: localhost did not resolve to a loopback address", host)
+		}
+		return net.JoinHostPort(host, strconv.Itoa(port)), nil
+	}
+
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return "", fmt.Errorf("refusing to listen on %q: the HTTP server only accepts loopback addresses (127.0.0.1, ::1, localhost)", host)
+	}
+	return net.JoinHostPort(ip.String(), strconv.Itoa(port)), nil
+}
+
+func allLoopback(ips []net.IP) bool {
+	if len(ips) == 0 {
+		return false
+	}
+	for _, ip := range ips {
+		if !ip.IsLoopback() {
+			return false
+		}
+	}
+	return true
 }
 
 func initGlobalToolScopeMap(t translations.TranslationHelperFunc) error {
