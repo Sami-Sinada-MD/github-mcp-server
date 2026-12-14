@@ -1,6 +1,8 @@
 # Streamable HTTP Server
 
-The Streamable HTTP mode enables the GitHub MCP Server to run as an HTTP service, allowing clients to connect via standard HTTP protocols. This mode is ideal for deployment scenarios where stdio transport isn't suitable, such as reverse proxy setups, containerized environments, or distributed architectures.
+The Streamable HTTP mode runs the GitHub MCP Server as an HTTP service for clients on the same machine. By default the process listens on both `127.0.0.1` and `::1`, so `http://localhost:8082` works whether the client connects with IPv4 or IPv6. Any non-loopback address is rejected, so the server accepts no connections from the network. A reverse proxy on the same host can forward to a loopback port when you want TLS in front of it.
+
+Inside a container, loopback is the container's own loopback. Publishing the port with `-p` does not reach the process. Use the stdio server for containerized clients, or run the HTTP server on the host.
 
 ## Features
 
@@ -20,7 +22,9 @@ Start the server on the default port (8082):
 github-mcp-server http
 ```
 
-The server will be available at `http://localhost:8082`.
+The server listens on `127.0.0.1:8082` and `[::1]:8082`. `--listen-host 127.0.0.1` or `--listen-host ::1` selects one of those addresses. `--listen-host localhost` listens on both. `--listen-host 0.0.0.0` (and any other non-loopback address) exits with an error. If IPv6 loopback is unavailable, the default still serves `127.0.0.1`.
+
+Requests must address the server as `localhost` or a loopback IP. A browser request must also come from a loopback `Origin`, which keeps a remote page or a DNS-rebinding name from calling the local server. When `--base-url` is set, that URL's host is accepted as well so a reverse proxy on the same machine can forward it. `--trust-proxy-headers` accepts the proxy's Host and Origin for that explicit deployment.
 
 ### With Scope Challenge
 

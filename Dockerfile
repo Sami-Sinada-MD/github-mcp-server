@@ -44,7 +44,8 @@ LABEL io.modelcontextprotocol.server.name="io.github.github/github-mcp-server"
 WORKDIR /server
 # Copy the binary from the build stage
 COPY --from=build /bin/github-mcp-server .
-# Expose the default port
+# Default HTTP port. HTTP mode binds 127.0.0.1 and ::1, so this port is not
+# reachable from other machines or via a published container port.
 EXPOSE 8082
 # Set the entrypoint to the server binary
 ENTRYPOINT ["/server/github-mcp-server"]
