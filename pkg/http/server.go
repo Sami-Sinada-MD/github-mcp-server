@@ -268,7 +268,9 @@ func RunHTTPServer(cfg ServerConfig) error {
 // resolveListenAddresses returns the loopback addresses the HTTP server should
 // bind. An empty host or "localhost" means both 127.0.0.1 and ::1, because
 // clients resolve localhost to either family and net.Listen on the name "localhost"
-// would open only one of them. An explicit loopback IP binds that address only.
+// would open only one of them. "localhost" also binds any other loopback address
+// it resolves to, so a remapped localhost still reaches this process.
+// An explicit loopback IP binds that address only.
 // Any other host is rejected so the process is never reachable from another machine.
 func resolveListenAddresses(host string, port int) ([]string, error) {
 	host = strings.TrimSpace(host)
@@ -277,6 +279,7 @@ func resolveListenAddresses(host string, port int) ([]string, error) {
 	}
 	portStr := strconv.Itoa(port)
 	if host == "" || strings.EqualFold(host, "localhost") {
+		var resolved []net.IP
 		if strings.EqualFold(host, "localhost") {
 			ips, err := net.LookupIP(host)
 			if err != nil {
@@ -285,11 +288,19 @@ func resolveListenAddresses(host string, port int) ([]string, error) {
 			if !allLoopback(ips) {
 				return nil, fmt.Errorf("refusing to listen on %q: localhost did not resolve to a loopback address", host)
 			}
+			resolved = ips
 		}
-		return []string{
+		addrs := []string{
 			net.JoinHostPort("127.0.0.1", portStr),
 			net.JoinHostPort("::1", portStr),
-		}, nil
+		}
+		for _, ip := range resolved {
+			addr := loopbackListenAddr(ip, portStr)
+			if !containsAddr(addrs, addr) {
+				addrs = append(addrs, addr)
+			}
+		}
+		return addrs, nil
 	}
 
 	ip := net.ParseIP(host)
@@ -308,8 +319,18 @@ var listenTCP = net.Listen
 func listenLoopback(addrs []string) ([]net.Listener, []string, error) {
 	var listeners []net.Listener
 	var skipped []string
+	sharedPort := ""
 	for _, addr := range addrs {
-		ln, err := listenTCP("tcp", addr)
+		listenAddr := addr
+		if sharedPort != "" {
+			rewritten, err := withListenPort(addr, sharedPort)
+			if err != nil {
+				closeListeners(listeners)
+				return nil, nil, fmt.Errorf("HTTP server listen %s: %w", addr, err)
+			}
+			listenAddr = rewritten
+		}
+		ln, err := listenTCP("tcp", listenAddr)
 		if err != nil {
 			if len(addrs) > 1 && isMissingAddressFamily(err) {
 				skipped = append(skipped, addr)
@@ -317,6 +338,11 @@ func listenLoopback(addrs []string) ([]net.Listener, []string, error) {
 			}
 			closeListeners(listeners)
 			return nil, nil, fmt.Errorf("HTTP server listen %s: %w", addr, err)
+		}
+		if sharedPort == "" {
+			if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
+				sharedPort = strconv.Itoa(tcpAddr.Port)
+			}
 		}
 		listeners = append(listeners, ln)
 	}
@@ -347,6 +373,35 @@ func isMissingAddressFamily(err error) bool {
 		}
 	}
 	return false
+}
+
+func loopbackListenAddr(ip net.IP, port string) string {
+	if v4 := ip.To4(); v4 != nil {
+		return net.JoinHostPort(v4.String(), port)
+	}
+	return net.JoinHostPort(ip.String(), port)
+}
+
+func containsAddr(addrs []string, want string) bool {
+	for _, addr := range addrs {
+		if addr == want {
+			return true
+		}
+	}
+	return false
+}
+
+// withListenPort reuses the port assigned to the first listener when the
+// caller asked the OS to choose one, so every loopback family shares it.
+func withListenPort(addr, port string) (string, error) {
+	host, requested, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", err
+	}
+	if requested != "0" {
+		return addr, nil
+	}
+	return net.JoinHostPort(host, port), nil
 }
 
 func allLoopback(ips []net.IP) bool {

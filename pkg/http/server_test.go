@@ -229,8 +229,38 @@ func TestResolveListenAddresses(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+			if tt.host == "localhost" {
+				assert.Contains(t, got, "127.0.0.1:8082")
+				assert.Contains(t, got, "[::1]:8082")
+				ips, lookupErr := net.LookupIP("localhost")
+				require.NoError(t, lookupErr)
+				for _, ip := range ips {
+					assert.Contains(t, got, loopbackListenAddr(ip, "8082"))
+				}
+				return
+			}
 			assert.Equal(t, tt.want, got)
 		})
+	}
+}
+
+func TestListenLoopbackPortZeroSharesPort(t *testing.T) {
+	addrs, err := resolveListenAddresses("", 0)
+	require.NoError(t, err)
+
+	listeners, _, err := listenLoopback(addrs)
+	require.NoError(t, err)
+	t.Cleanup(func() { closeListeners(listeners) })
+	require.NotEmpty(t, listeners)
+
+	port := listeners[0].Addr().(*net.TCPAddr).Port
+	require.NotZero(t, port)
+	for _, ln := range listeners {
+		assert.Equal(t, port, ln.Addr().(*net.TCPAddr).Port)
+	}
+	require.NoError(t, dialAddr(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port))))
+	if len(listeners) > 1 {
+		require.NoError(t, dialAddr(t, net.JoinHostPort("::1", strconv.Itoa(port))))
 	}
 }
 
