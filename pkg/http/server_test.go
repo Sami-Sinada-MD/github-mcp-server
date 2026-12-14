@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"strconv"
 	"syscall"
@@ -241,6 +242,16 @@ func TestListenLoopbackAcceptsV4AndV6(t *testing.T) {
 	listeners, skipped, err := listenLoopback(addrs)
 	require.NoError(t, err)
 	t.Cleanup(func() { closeListeners(listeners) })
+
+	v6, v6err := net.Listen("tcp", "[::1]:0")
+	if v6err != nil {
+		require.Len(t, listeners, 1)
+		assert.Equal(t, []string{addrs[1]}, skipped)
+		require.NoError(t, dialAddr(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port))))
+		return
+	}
+	require.NoError(t, v6.Close())
+
 	assert.Empty(t, skipped)
 	require.Len(t, listeners, 2)
 
@@ -284,7 +295,10 @@ func TestListenLoopbackSkipsUnsupportedFamily(t *testing.T) {
 func TestIsMissingAddressFamily(t *testing.T) {
 	assert.True(t, isMissingAddressFamily(&net.OpError{Op: "listen", Err: syscall.EAFNOSUPPORT}))
 	assert.True(t, isMissingAddressFamily(&net.OpError{Op: "listen", Err: syscall.EADDRNOTAVAIL}))
+	assert.True(t, isMissingAddressFamily(fmt.Errorf("listen: %w", &net.OpError{Op: "listen", Err: syscall.Errno(10049)})))
+	assert.True(t, isMissingAddressFamily(&net.OpError{Op: "listen", Err: syscall.Errno(10047)}))
 	assert.False(t, isMissingAddressFamily(&net.OpError{Op: "listen", Err: syscall.EADDRINUSE}))
+	assert.False(t, isMissingAddressFamily(&net.OpError{Op: "listen", Err: syscall.Errno(10048)}))
 }
 
 func freePort(t *testing.T) int {

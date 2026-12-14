@@ -72,9 +72,20 @@ func listenCallback(port int, bindAll bool) ([]net.Listener, error) {
 }
 
 func missingIPv6Loopback(err error) bool {
-	return errors.Is(err, syscall.EAFNOSUPPORT) ||
+	if errors.Is(err, syscall.EAFNOSUPPORT) ||
 		errors.Is(err, syscall.EPROTONOSUPPORT) ||
-		errors.Is(err, syscall.EADDRNOTAVAIL)
+		errors.Is(err, syscall.EADDRNOTAVAIL) {
+		return true
+	}
+	// Windows returns Winsock codes that do not match the syscall constants.
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case 10047, 10043, 10049: // WSAEAFNOSUPPORT, WSAEPROTONOSUPPORT, WSAEADDRNOTAVAIL
+			return true
+		}
+	}
+	return false
 }
 
 // newCallbackServer starts a callback server on listeners that validates state
