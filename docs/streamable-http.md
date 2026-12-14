@@ -24,6 +24,8 @@ github-mcp-server http
 
 The server listens on `127.0.0.1:8082` and `[::1]:8082`. `--listen-host 127.0.0.1` or `--listen-host ::1` selects one of those addresses. `--listen-host localhost` listens on both. `--listen-host 0.0.0.0` (and any other non-loopback address) exits with an error. If IPv6 loopback is unavailable, the default still serves `127.0.0.1`.
 
+Requests must address the server as `localhost` or a loopback IP. A browser request must also come from a loopback `Origin`, which keeps a remote page or a DNS-rebinding name from calling the local server. When `--base-url` is set, that URL's host is accepted as well so a reverse proxy on the same machine can forward it. `--trust-proxy-headers` accepts the proxy's Host and Origin for that explicit deployment.
+
 ### With Scope Challenge
 
 Enable scope validation to enforce GitHub permission checks:

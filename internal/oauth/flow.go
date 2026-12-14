@@ -79,7 +79,7 @@ func (m *Manager) beginPKCE(prompter Prompter) (*flowPlan, error) {
 
 	// Bind to all interfaces only inside a container, where the published port
 	// is delivered via eth0 rather than loopback. Native runs stay on loopback.
-	listener, err := listenCallback(m.config.CallbackPort, m.inDocker())
+	listeners, err := listenCallback(m.config.CallbackPort, m.inDocker())
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errCallbackBind, err)
 	}
@@ -90,7 +90,7 @@ func (m *Manager) beginPKCE(prompter Prompter) (*flowPlan, error) {
 		// authorization code off the network.
 		m.logger.Warn(fmt.Sprintf("OAuth callback is listening on all container interfaces; publish it to loopback only (e.g. -p 127.0.0.1:%d:%d) so the authorization code is not exposed on your network", m.config.CallbackPort, m.config.CallbackPort))
 	}
-	cs := newCallbackServer(listener, state)
+	cs := newCallbackServer(listeners, state)
 
 	oc := m.oauth2Config(cs.redirect)
 	authURL := oc.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier))

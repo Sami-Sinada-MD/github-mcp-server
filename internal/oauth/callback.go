@@ -3,10 +3,13 @@ package oauth
 import (
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"html/template"
 	"net"
 	"net/http"
+	"strings"
+	"syscall"
 	"time"
 )
 
@@ -28,56 +31,78 @@ type callbackResult struct {
 // callbackServer is a short-lived local HTTP server that captures the
 // authorization code from the OAuth redirect.
 type callbackServer struct {
-	server   *http.Server
-	listener net.Listener
-	redirect string
-	results  chan callbackResult
+	server    *http.Server
+	listeners []net.Listener
+	redirect  string
+	results   chan callbackResult
 }
 
 // listenCallback binds the local callback listener.
 //
-// It binds to loopback (127.0.0.1) by default so the callback server is never
-// exposed on other interfaces. bindAll is set only inside a container, where
-// Docker's published-port DNAT delivers traffic to the container's eth0 rather
-// than to loopback; host-side exposure is still constrained by the publish
-// (e.g. -p 127.0.0.1:8085:8085). A native run — even with a fixed port — stays
-// on loopback.
-func listenCallback(port int, bindAll bool) (net.Listener, error) {
-	host := "127.0.0.1"
+// A native run binds both 127.0.0.1 and ::1 so the browser redirect to
+// localhost reaches this process on either family, and so another local
+// process cannot take the unbound family and receive the authorization code.
+// bindAll is set only inside a container, where Docker's published-port DNAT
+// delivers traffic to the container's eth0 rather than to loopback; host-side
+// exposure is still constrained by the publish (e.g. -p 127.0.0.1:8085:8085).
+func listenCallback(port int, bindAll bool) ([]net.Listener, error) {
 	if bindAll {
-		host = "0.0.0.0"
+		addr := fmt.Sprintf("0.0.0.0:%d", port)
+		listener, err := net.Listen("tcp", addr)
+		if err != nil {
+			return nil, fmt.Errorf("starting callback listener on %s: %w", addr, err)
+		}
+		return []net.Listener{listener}, nil
 	}
-	addr := fmt.Sprintf("%s:%d", host, port)
-	listener, err := net.Listen("tcp", addr)
+
+	v4, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
-		return nil, fmt.Errorf("starting callback listener on %s: %w", addr, err)
+		return nil, fmt.Errorf("starting callback listener on 127.0.0.1:%d: %w", port, err)
 	}
-	return listener, nil
+	boundPort := v4.Addr().(*net.TCPAddr).Port
+	v6, err := net.Listen("tcp", fmt.Sprintf("[::1]:%d", boundPort))
+	if err != nil {
+		if missingIPv6Loopback(err) {
+			return []net.Listener{v4}, nil
+		}
+		_ = v4.Close()
+		return nil, fmt.Errorf("starting callback listener on [::1]:%d: %w", boundPort, err)
+	}
+	return []net.Listener{v4, v6}, nil
 }
 
-// newCallbackServer starts a callback server on listener that validates state
+func missingIPv6Loopback(err error) bool {
+	return errors.Is(err, syscall.EAFNOSUPPORT) ||
+		errors.Is(err, syscall.EPROTONOSUPPORT) ||
+		errors.Is(err, syscall.EADDRNOTAVAIL)
+}
+
+// newCallbackServer starts a callback server on listeners that validates state
 // and reports the result on a buffered channel. The redirect URI always uses
 // localhost so it matches the value registered on the OAuth/GitHub App.
-func newCallbackServer(listener net.Listener, expectedState string) *callbackServer {
+func newCallbackServer(listeners []net.Listener, expectedState string) *callbackServer {
 	cs := &callbackServer{
-		server:   &http.Server{ReadHeaderTimeout: 10 * time.Second}, // ReadHeaderTimeout guards against Slowloris.
-		listener: listener,
-		redirect: fmt.Sprintf("http://localhost:%d/callback", listener.Addr().(*net.TCPAddr).Port),
-		results:  make(chan callbackResult, 1),
+		server:    &http.Server{ReadHeaderTimeout: 10 * time.Second}, // ReadHeaderTimeout guards against Slowloris.
+		listeners: listeners,
+		redirect:  fmt.Sprintf("http://localhost:%d/callback", listeners[0].Addr().(*net.TCPAddr).Port),
+		results:   make(chan callbackResult, 1),
 	}
 	cs.server.Handler = cs.handler(expectedState)
 
-	go func() {
-		if err := cs.server.Serve(listener); err != nil && err != http.ErrServerClosed {
-			cs.report(callbackResult{err: fmt.Errorf("callback server: %w", err)})
-		}
-	}()
+	for _, ln := range listeners {
+		go func(ln net.Listener) {
+			if err := cs.server.Serve(ln); err != nil && err != http.ErrServerClosed {
+				cs.report(callbackResult{err: fmt.Errorf("callback server: %w", err)})
+			}
+		}(ln)
+	}
 
 	return cs
 }
 
 // handler renders the callback endpoint. It reports the outcome exactly once and
-// always shows the user a friendly page.
+// always shows the user a friendly page. A non-loopback Host is rejected so a
+// DNS-rebinding page cannot deliver or read the authorization redirect.
 func (cs *callbackServer) handler(expectedState string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
@@ -109,7 +134,30 @@ func (cs *callbackServer) handler(expectedState string) http.Handler {
 		cs.report(callbackResult{code: code})
 		renderSuccess(w)
 	})
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !callbackHostAllowed(r.Host) {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func callbackHostAllowed(hostport string) bool {
+	hostport = strings.TrimSpace(hostport)
+	if hostport == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(hostport)
+	if err != nil {
+		host = hostport
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSuffix(host, "]"), "["), ".")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // report delivers the first outcome and drops later ones (the channel is
@@ -137,7 +185,9 @@ func (cs *callbackServer) close() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = cs.server.Shutdown(shutdownCtx)
-	_ = cs.listener.Close()
+	for _, ln := range cs.listeners {
+		_ = ln.Close()
+	}
 }
 
 func renderSuccess(w http.ResponseWriter) {

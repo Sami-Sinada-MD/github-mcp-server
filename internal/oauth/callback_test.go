@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -17,6 +18,7 @@ func serveCallback(t *testing.T, expectedState, query string) (*httptest.Respons
 	cs := &callbackServer{results: make(chan callbackResult, 1)}
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/callback?"+query, nil)
+	req.Host = "localhost"
 
 	cs.handler(expectedState).ServeHTTP(rec, req)
 
@@ -71,22 +73,63 @@ func TestCallbackHandlerEscapesError(t *testing.T) {
 }
 
 func TestListenCallbackRandomPortIsLoopback(t *testing.T) {
-	listener, err := listenCallback(0, false)
+	listeners, err := listenCallback(0, false)
 	require.NoError(t, err)
-	defer listener.Close()
+	defer closeCallbackListeners(listeners)
 
-	addr, ok := listener.Addr().(*net.TCPAddr)
-	require.True(t, ok)
-	assert.True(t, addr.IP.IsLoopback(), "default bind must be loopback only, got %s", addr.IP)
-	assert.NotZero(t, addr.Port)
+	require.NotEmpty(t, listeners)
+	port := listeners[0].Addr().(*net.TCPAddr).Port
+	assert.NotZero(t, port)
+	for _, listener := range listeners {
+		addr, ok := listener.Addr().(*net.TCPAddr)
+		require.True(t, ok)
+		assert.True(t, addr.IP.IsLoopback(), "default bind must be loopback only, got %s", addr.IP)
+		assert.Equal(t, port, addr.Port)
+	}
+
+	conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(port)))
+	require.NoError(t, err)
+	_ = conn.Close()
+	if len(listeners) == 2 {
+		conn, err = net.Dial("tcp", net.JoinHostPort("::1", itoa(port)))
+		require.NoError(t, err)
+		_ = conn.Close()
+	}
 }
 
 func TestListenCallbackBindAllForContainer(t *testing.T) {
-	listener, err := listenCallback(0, true)
+	listeners, err := listenCallback(0, true)
 	require.NoError(t, err)
-	defer listener.Close()
+	defer closeCallbackListeners(listeners)
 
-	addr, ok := listener.Addr().(*net.TCPAddr)
+	require.Len(t, listeners, 1)
+	addr, ok := listeners[0].Addr().(*net.TCPAddr)
 	require.True(t, ok)
 	assert.True(t, addr.IP.IsUnspecified(), "bindAll must bind all interfaces, got %s", addr.IP)
+}
+
+func TestCallbackHandlerRejectsNonLoopbackHost(t *testing.T) {
+	cs := &callbackServer{results: make(chan callbackResult, 1)}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/callback?code=the-code&state=state123", nil)
+	req.Host = "evil.example"
+
+	cs.handler("state123").ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	select {
+	case <-cs.results:
+		t.Fatal("non-loopback Host must not complete the callback")
+	default:
+	}
+}
+
+func closeCallbackListeners(listeners []net.Listener) {
+	for _, ln := range listeners {
+		_ = ln.Close()
+	}
+}
+
+func itoa(port int) string {
+	return strconv.Itoa(port)
 }

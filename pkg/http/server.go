@@ -186,6 +186,7 @@ func RunHTTPServer(cfg ServerConfig) error {
 	}
 
 	r := chi.NewRouter()
+	r.Use(middleware.RequireLoopbackRequest(middleware.BaseURLHostname(cfg.BaseURL), cfg.TrustProxyHeaders))
 	handler := NewHTTPMcpHandler(ctx, &cfg, deps, t, logger, apiHost, append(serverOptions, WithFeatureChecker(featureChecker), WithOAuthConfig(oauthCfg))...)
 	oauthHandler, err := oauth.NewAuthHandler(oauthCfg, apiHost)
 	if err != nil {
