@@ -223,7 +223,7 @@ func Test_SetRepositorySecret(t *testing.T) {
 	assert.Equal(t, "set_repository_secret", toolDef.Tool.Name)
 	assert.False(t, toolDef.Tool.Annotations.ReadOnlyHint)
 	require.NotNil(t, toolDef.Tool.Annotations.DestructiveHint)
-	assert.False(t, *toolDef.Tool.Annotations.DestructiveHint)
+	assert.True(t, *toolDef.Tool.Annotations.DestructiveHint)
 
 	schema, ok := toolDef.Tool.InputSchema.(*jsonschema.Schema)
 	require.True(t, ok, "InputSchema should be *jsonschema.Schema")

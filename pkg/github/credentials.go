@@ -209,7 +209,7 @@ func SetRepositorySecret(t translations.TranslationHelperFunc) inventory.ServerT
 			Annotations: &mcp.ToolAnnotations{
 				Title:           t("TOOL_SET_REPOSITORY_SECRET_USER_TITLE", "Set repository secret"),
 				ReadOnlyHint:    false,
-				DestructiveHint: github.Ptr(false),
+				DestructiveHint: github.Ptr(true),
 			},
 			InputSchema: &jsonschema.Schema{
 				Type: "object",
