@@ -258,22 +258,22 @@ func SetRepositorySecret(t translations.TranslationHelperFunc) inventory.ServerT
 				return nil, nil, fmt.Errorf("failed to get GitHub client: %w", err)
 			}
 
-			pubKey, resp, err := client.Actions.GetRepoPublicKey(ctx, owner, repo)
+			pubKey, keyResp, err := client.Actions.GetRepoPublicKey(ctx, owner, repo)
 			if err != nil {
 				return ghErrors.NewGitHubAPIErrorResponse(ctx,
 					fmt.Sprintf("failed to get public key for repository '%s/%s'", owner, repo),
-					resp,
+					keyResp,
 					err,
 				), nil, nil
 			}
-			defer func() { _ = resp.Body.Close() }()
+			defer func() { _ = keyResp.Body.Close() }()
 
-			if resp.StatusCode != http.StatusOK {
-				body, err := io.ReadAll(resp.Body)
+			if keyResp.StatusCode != http.StatusOK {
+				body, err := io.ReadAll(keyResp.Body)
 				if err != nil {
 					return nil, nil, fmt.Errorf("failed to read response body: %w", err)
 				}
-				return ghErrors.NewGitHubAPIStatusErrorResponse(ctx, "failed to get repository public key", resp, body), nil, nil
+				return ghErrors.NewGitHubAPIStatusErrorResponse(ctx, "failed to get repository public key", keyResp, body), nil, nil
 			}
 
 			encryptedValue, err := encryptSecretWithPublicKey(pubKey.GetKey(), value)
@@ -281,7 +281,7 @@ func SetRepositorySecret(t translations.TranslationHelperFunc) inventory.ServerT
 				return utils.NewToolResultError("failed to encrypt secret value"), nil, nil
 			}
 
-			resp, err = client.Actions.CreateOrUpdateRepoSecret(ctx, owner, repo, name, github.SecretRequest{
+			resp, err := client.Actions.CreateOrUpdateRepoSecret(ctx, owner, repo, name, github.SecretRequest{
 				KeyID:          pubKey.GetKeyID(),
 				EncryptedValue: encryptedValue,
 			})

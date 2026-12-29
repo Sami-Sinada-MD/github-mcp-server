@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"testing"
 	"time"
@@ -300,6 +301,45 @@ func Test_SetRepositorySecret(t *testing.T) {
 			assert.NotContains(t, encrypted, "test-secret-value")
 		})
 	}
+}
+
+type failPutTransport struct{ next http.RoundTripper }
+
+func (f failPutTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodPut {
+		return nil, errors.New("connection reset")
+	}
+	return f.next.RoundTrip(r)
+}
+
+func Test_SetRepositorySecret_PutTransportError(t *testing.T) {
+	publicKey, _, err := box.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	mockedClient := MockHTTPClientWithHandlers(map[string]http.HandlerFunc{
+		GetReposActionsSecretsPublicKeyByOwnerByRepo: mockResponse(t, http.StatusOK, &github.PublicKey{
+			KeyID: github.Ptr("test-key-id"),
+			Key:   github.Ptr(base64.StdEncoding.EncodeToString(publicKey[:])),
+		}),
+	})
+	mockedClient.Transport = failPutTransport{next: mockedClient.Transport}
+
+	deps := BaseDeps{Client: mustNewGHClient(t, mockedClient)}
+	toolDef := SetRepositorySecret(translations.NullTranslationHelper)
+	handler := toolDef.Handler(deps)
+	request := createMCPRequest(map[string]any{
+		"owner": "owner",
+		"repo":  "repo",
+		"name":  "EXAMPLE_TOKEN",
+		"value": "test-secret-value",
+	})
+
+	result, err := handler(ContextWithDeps(context.Background(), deps), &request)
+	require.NoError(t, err)
+	require.True(t, result.IsError)
+	errorContent := getErrorResult(t, result)
+	assert.Contains(t, errorContent.Text, "failed to set")
+	assert.NotContains(t, errorContent.Text, "test-secret-value")
 }
 
 func Test_DeleteRepositorySecret(t *testing.T) {
